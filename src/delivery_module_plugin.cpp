@@ -1,4 +1,5 @@
 #include "delivery_module_plugin.h"
+#include <logos_caller.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -1692,4 +1693,133 @@ StdLogosResult DeliveryModuleImpl::addMixPeer(const std::string& recordJson) {
     return callApiRetValue("waku_mix_add_peer", CALLBACK_TIMEOUT,
         bindApiCall(logosdelivery_ctx_waku_mix_add_peer, asCtx(deliveryCtxHandle),
                     recordJson.c_str()));
+}
+
+
+// ── delivery.resolve_send_block: a headless router (intent chaining) ─────────
+//
+// The app knows only delivery's word for the failure. Whether it is an RLN
+// membership is delivery's to find out (its own RLN state, rln_module's
+// membership), and the next hop's answer is narrowed to delivery's schema.
+
+namespace {
+constexpr const char* kSendBlockIntent = "delivery.resolve_send_block";
+constexpr const char* kEnsureMembership = "rln.ensure_membership";
+constexpr int kIntentsCallMs = 10000;
+const std::string kIntentsModule = "intents_module";
+}  // namespace
+
+std::string DeliveryModuleImpl::deliver(const std::string& dispatch, const std::string& intent,
+                                        const std::string& params_json, const std::string& requester)
+{
+    (void)requester;
+    if (!logos::currentCaller().isModule("intents_module") || intent != kSendBlockIntent
+        || !isContextReady() || dispatch.empty() || dispatch.size() > 128)
+        return R"({"ok":false})";
+    // error_code is the app's echo of what delivery told it: read, never trusted
+    // to decide; delivery looks at its own state below.
+    const nlohmann::json params = nlohmann::json::parse(params_json, nullptr, false);
+    const std::string code = params.is_object() && params.contains("error_code") && params["error_code"].is_string()
+        ? params["error_code"].get<std::string>() : std::string();
+    fprintf(stderr, "DeliveryModuleImpl: resolve_send_block asked (error_code %s)\n",
+            code.size() <= 64 ? code.c_str() : "<long>");
+    {
+        std::lock_guard<std::mutex> lock(sendBlockMutex);
+        if (!sendBlockSettledHooked) {
+            sendBlockSettledHooked = modules().bind_intents(kIntentsModule).onSettled(
+                [this](const std::string& handle) { finishSendBlock(handle); });
+        }
+    }
+    routeSendBlock(dispatch);
+    return R"({"ok":true,"present":false})";
+}
+
+void DeliveryModuleImpl::routeSendBlock(const std::string& dispatch)
+{
+    const StdLogosResult state = rlnState();
+    const nlohmann::json v = state.value;
+    if (!v.is_object() || v.value("state", "") != "Ready" || !v.contains("registryId")) {
+        // RLN is off or not up: a membership can't be what failed the send.
+        answerSendBlock(dispatch, false, nlohmann::json(), "failed");
+        return;
+    }
+    modules().rln_module.get_membership_stateAsyncResult(
+        v.value("registryId", ""), v.value("rlnIdentifier", ""),
+        [this, dispatch, v](logos::AsyncResult<std::string> r) {
+            const nlohmann::json m = r.ok() ? nlohmann::json::parse(r.value, nullptr, false) : nlohmann::json();
+            if (m.is_object() && m.value("state", "") == "active") {
+                fprintf(stderr, "DeliveryModuleImpl: resolve_send_block: the membership is active; nothing to route\n");
+                answerSendBlock(dispatch, false, nlohmann::json(), "failed");
+                return;
+            }
+            chainToMembership(dispatch, v);
+        },
+        95000);
+}
+
+void DeliveryModuleImpl::chainToMembership(const std::string& dispatch, const nlohmann::json& rlnStateValue)
+{
+    const nlohmann::json next{{"network", "logos.test"},
+                              {"registry_id", rlnStateValue.value("registryId", "")},
+                              {"reason", "no_active_membership"}};
+    modules().bind_intents(kIntentsModule).request_chainedAsyncResult(
+        dispatch, kEnsureMembership, next.dump(),
+        [this, dispatch](logos::AsyncResult<std::string> r) {
+            const nlohmann::json reply = r.ok() ? nlohmann::json::parse(r.value, nullptr, false) : nlohmann::json();
+            if (!reply.is_object() || !reply.value("ok", false)) {
+                fprintf(stderr, "DeliveryModuleImpl: resolve_send_block: chaining refused (%s)\n",
+                        reply.is_object() ? reply.value("error", "?").c_str() : "no reply");
+                answerSendBlock(dispatch, false, nlohmann::json(), "failed");
+                return;
+            }
+            const std::string handle = reply.value("handle", "");
+            {
+                std::lock_guard<std::mutex> lock(sendBlockMutex);
+                sendBlockRoutes[handle] = SendBlockRoute{dispatch, reply.value("receipt", "")};
+            }
+            fprintf(stderr, "DeliveryModuleImpl: resolve_send_block: passed on as %s\n", kEnsureMembership);
+            finishSendBlock(handle);   // it may have settled before this reply
+        },
+        kIntentsCallMs);
+}
+
+void DeliveryModuleImpl::finishSendBlock(const std::string& handle)
+{
+    SendBlockRoute route;
+    {
+        std::lock_guard<std::mutex> lock(sendBlockMutex);
+        const auto it = sendBlockRoutes.find(handle);
+        if (it == sendBlockRoutes.end()) return;
+        route = it->second;
+    }
+    modules().bind_intents(kIntentsModule).resultAsyncResult(
+        handle, route.receipt,
+        [this, handle, route](logos::AsyncResult<std::string> r) {
+            const nlohmann::json reply = r.ok() ? nlohmann::json::parse(r.value, nullptr, false) : nlohmann::json();
+            if (!reply.is_object() || reply.value("state", "") != "settled") return;
+            {
+                std::lock_guard<std::mutex> lock(sendBlockMutex);
+                if (!sendBlockRoutes.erase(handle)) return;
+            }
+            // Delivery's own schema: RLN's details stop here.
+            const nlohmann::json result = reply.value("result", nlohmann::json::object());
+            const nlohmann::json data = result.value("data", nlohmann::json::object());
+            const bool registered = result.value("ok", false) && data.is_object() && data.value("registered", false);
+            if (registered)
+                answerSendBlock(route.dispatch, true, nlohmann::json{{"resolved", true}, {"can_retry", true}}, "");
+            else
+                answerSendBlock(route.dispatch, false, nlohmann::json(),
+                                result.value("error", "") == "cancelled" ? "cancelled" : "failed");
+        },
+        kIntentsCallMs);
+}
+
+void DeliveryModuleImpl::answerSendBlock(const std::string& dispatch, bool ok, const nlohmann::json& data,
+                                         const std::string& error)
+{
+    fprintf(stderr, "DeliveryModuleImpl: resolve_send_block answered %s%s%s\n", ok ? "ok" : "no",
+            error.empty() ? "" : ": ", error.c_str());
+    modules().bind_intents(kIntentsModule).respondAsyncResult(
+        dispatch, ok, data.is_null() ? std::string() : data.dump(), error,
+        [](logos::AsyncResult<std::string>) {}, kIntentsCallMs);
 }

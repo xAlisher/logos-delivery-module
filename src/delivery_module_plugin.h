@@ -435,6 +435,20 @@ public:
      */
     StdLogosResult rlnState();
 
+    /**
+     * @brief intents_module's delivery of `delivery.resolve_send_block`
+     *        (this module is its headless router; see metadata.json).
+     *
+     * An app whose send this module failed asks how to get past it, with the
+     * delivery-scoped `error_code` it was given. Only delivery decides what the
+     * failure was: when RLN is on and the messaging membership is not active,
+     * the request is passed on as `rln.ensure_membership` (request_chained),
+     * and the RLN side's answer is translated into `{resolved, can_retry}`.
+     * Anything else is answered `failed`: nothing here can fix it. Never shows
+     * a screen (`{"ok": true, "present": false}`); called by intents_module only.
+     */
+    std::string deliver(const std::string& dispatch, const std::string& intent, const std::string& params_json, const std::string& requester);
+
     std::string name() const { return "delivery_module"; }
 
 /** @} */
@@ -547,6 +561,20 @@ logos_events:
 /** @} */
 
 private:
+    // delivery.resolve_send_block (deliver): the request passed on, by the
+    // handle of the next hop.
+    struct SendBlockRoute {
+        std::string dispatch;
+        std::string receipt;
+    };
+    void routeSendBlock(const std::string& dispatch);
+    void chainToMembership(const std::string& dispatch, const nlohmann::json& rlnStateValue);
+    void finishSendBlock(const std::string& handle);
+    void answerSendBlock(const std::string& dispatch, bool ok, const nlohmann::json& data, const std::string& error);
+    std::mutex sendBlockMutex;
+    std::unordered_map<std::string, SendBlockRoute> sendBlockRoutes;
+    bool sendBlockSettledHooked = false;
+
     // Wires the bridge to the co-loaded RLN module on first use — modules()
     // is only valid once the framework has handed the context over — then
     // starts it. Both enable doors (rlnBridgeEnable, startRlnBackend) funnel

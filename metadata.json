@@ -1,7 +1,7 @@
 {
     "name": "delivery_module",
     "display_name": "Delivery Module",
-    "version": "0.4.2",
+    "version": "0.4.3",
     "description": "Logos Delivery Module - High-level message-delivery API",
     "author": "Logos Core Team",
     "type": "core",
@@ -11,8 +11,12 @@
     "codegen": {
         "impl_header": "delivery_module_plugin.h"
     },
-    "dependencies": ["rln_module"],
-    "optional_dependencies": ["libp2p_module"],
+    "dependencies": [
+        "rln_module"
+    ],
+    "optional_dependencies": [
+        "libp2p_module"
+    ],
     "include": [
         "liblogosdelivery.so",
         "liblogosdelivery.dylib",
@@ -29,7 +33,9 @@
     "capabilities": [],
     "nix": {
         "packages": {
-            "runtime": ["nlohmann_json"]
+            "runtime": [
+                "nlohmann_json"
+            ]
         },
         "external_libraries": [
             {
@@ -41,7 +47,49 @@
             }
         ],
         "cmake": {
-            "extra_include_dirs": ["lib"]
+            "extra_include_dirs": [
+                "lib"
+            ]
         }
-    }
+    },
+    "interface_dependencies": [
+        {
+            "name": "intents",
+            "file": "contracts/intents.lidl",
+            "input": "logos-intents-module"
+        }
+    ],
+    "provides": [
+        {
+            "intent": "delivery.resolve_send_block",
+            "role": "router",
+            "description": "Get past a send this module failed. Headless: passes it on to whatever can fix the cause (an RLN membership) and answers in delivery's terms.",
+            "params": [
+                {
+                    "name": "error_code",
+                    "type": "string",
+                    "required": true,
+                    "description": "What delivery said when the send failed (messageError's reason, e.g. NotPropagated)"
+                }
+            ],
+            "result": [
+                {
+                    "name": "resolved",
+                    "type": "bool",
+                    "required": true
+                },
+                {
+                    "name": "can_retry",
+                    "type": "bool",
+                    "required": true
+                }
+            ]
+        }
+    ],
+    "uses": [
+        {
+            "intent": "rln.ensure_membership",
+            "need": "a messaging membership to send"
+        }
+    ]
 }
